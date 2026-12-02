@@ -1,186 +1,201 @@
-// DUSTLINE RUSH — boot and the one loop: input is read every frame, the
-// race advances in fixed 1/60 s steps, and the renderer paints what is
-// there. Screens: title (pick a car), countdown, race, paused, results.
-// ?seed=N fixes the race. ?shot=start|play|finish (with &seed=N) stages that
-// scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
-import { BEST_KEY, CARS, STEP } from './config.js';
-import { createTrack } from './track.js';
-import { createRace, EVENT_FINISH, EVENT_LAP } from './physics.js';
-import { ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, ACTION_RESTART, createInput } from './input.js';
-import { createAudio } from './audio.js';
-import { createRenderer, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_RESULTS, SCREEN_TITLE } from './render.js';
+// DUSTLINE RUSH — boot, fixed-step loop, screens and shot mode.
+// Browser entry point (game/index.html loads this as a module).
+
+import { VIEW_W, VIEW_H, TOTAL_LAPS, FIXED_DT, PLAYER_CARS, clamp } from './config.js';
+import { buildTrack } from './track.js';
+import { createRace, stepRace, playerAutopilot } from './physics.js';
+import {
+  drawWorld, drawHUD, drawTitle, drawPause, drawResults, cameraFor,
+} from './render.js';
+import { createInput, attachInput, wasPressed, endFrame, driveFromKeys, inside } from './input.js';
+import { unlock, setMuted, isMuted, updateEngine, countdownBeeps, fanfare, stopEngine } from './audio.js';
 import { stageShot } from './shots.js';
 
-const MAX_FRAME = 0.25;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+canvas.width = VIEW_W;
+canvas.height = VIEW_H;
 
 const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-// The seed steadies the scenery; the race itself is deterministic per seed.
-void seed;
+const shotName = params.get('shot');
+const seed = Number(params.get('seed') || 1);
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const track = createTrack();
-let carIndex = 0;
-let race = createRace(track, carIndex);
-const renderer = createRenderer(canvas, track);
-const audio = createAudio();
+// Buttons live in screen space; the hit rects are shared with the renderer.
+const BUTTONS = {
+  start: { x: VIEW_W / 2 - 150, y: 452, w: 300, h: 64 },
+  resume: { x: VIEW_W / 2 - 150, y: 330, w: 300, h: 64 },
+  again: { x: VIEW_W / 2 - 150, y: 500, w: 300, h: 64 },
+};
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+function cardRect(i) {
+  return { x: VIEW_W / 2 - 480 + i * 330, y: 190, w: 300, h: 210 };
+}
+
+let track = buildTrack(20261203 + seed);
+let race = createRace(track, PLAYER_CARS[0].id);
+let selected = 0;
+let input = createInput();
+attachInput(input, canvas);
+let accumulator = 0;
+let lastTime = 0;
+let demoTime = 0;
+
+function newRace() {
+  track = buildTrack(20261203 + seed);
+  race = createRace(track, PLAYER_CARS[selected].id);
+  race.state = 'title';
+}
+
+function beginCountdown() {
+  unlock();
+  // Fresh grid every start: the title demo race is mid-lap and must not
+  // leak its positions into the real race.
+  race = createRace(track, PLAYER_CARS[selected].id);
+  race.state = 'countdown';
+  race.countdown = 3.999;
+  countdownBeeps();
+}
+
+function step(dt) {
+  if (race.state === 'countdown') {
+    race.countdown -= dt;
+    if (race.countdown <= 0) {
+      race.state = 'racing';
+      race.time = 0;
+      for (const c of race.racers) {
+        c.lapStart = 0;
+        c.lap = 1;
+        c.gate = 0;
+      }
+    }
+    return;
+  }
+  if (race.state !== 'racing') return;
+  stepRace(race, driveFromKeys(input), dt);
+  const p = race.player;
+  updateEngine(p.speed, p.spec.topSpeed, p.drifting, p.offTrack);
+  if (p.finished && race.state === 'racing' && race.racers.every((c) => c.finished)) {
+    race.state = 'results';
+    stopEngine();
+    if (p.place === 1) fanfare();
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off: the best time then lasts this visit only.
+function handleKeys() {
+  if (wasPressed(input, 'm')) setMuted(!isMuted());
+  if (race.state === 'title') {
+    if (wasPressed(input, '1')) selected = 0;
+    if (wasPressed(input, '2')) selected = 1;
+    if (wasPressed(input, '3')) selected = 2;
+    if (wasPressed(input, 'enter') || wasPressed(input, ' ')) beginCountdown();
+  } else if (race.state === 'racing') {
+    if (wasPressed(input, 'p') || wasPressed(input, 'escape')) {
+      race.state = 'paused';
+      stopEngine();
+    }
+  } else if (race.state === 'paused') {
+    if (wasPressed(input, 'p') || wasPressed(input, 'escape')) race.state = 'racing';
+  }
+  if (wasPressed(input, 'r') && race.state !== 'title') {
+    newRace();
+    beginCountdown();
+  }
+  // Mouse: car cards, START, resume, race again.
+  if (input.mouse.clicked) {
+    const m = { x: input.mouse.clickX, y: input.mouse.clickY };
+    if (race.state === 'title') {
+      for (let i = 0; i < 3; i++) {
+        if (inside(m, cardRect(i))) {
+          selected = i;
+          unlock();
+        }
+      }
+      if (inside(m, BUTTONS.start)) beginCountdown();
+    } else if (race.state === 'paused' && inside(m, BUTTONS.resume)) {
+      race.state = 'racing';
+    } else if (race.state === 'results' && inside(m, BUTTONS.again)) {
+      newRace();
+      beginCountdown();
+    }
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, race);
-  let painted = 0;
-  function paint() {
-    renderer.draw(race, scene.screen, carIndex, readBest(), audio.isMuted());
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+function render() {
+  ctx.clearRect(0, 0, VIEW_W, VIEW_H);
+  if (race.state === 'title') {
+    // Attract mode: the demo race cruises behind the title cards.
+    const cam = cameraFor(race.player);
+    drawWorld(ctx, race, cam);
+    drawTitle(ctx, race, selected, BUTTONS);
+    return;
   }
-  requestAnimationFrame(paint);
+  const cam = cameraFor(race.player);
+  drawWorld(ctx, race, cam);
+  // The results screen carries its own summary; the live HUD underneath
+  // would only show a parked car reading 0 km/h OFF TRACK.
+  if (race.state !== 'results') drawHUD(ctx, race);
+  if (race.state === 'paused') drawPause(ctx, BUTTONS);
+  if (race.state === 'results') drawResults(ctx, race, BUTTONS);
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
-  let boxes = null;
-  let lastCountdown = 4;
-
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startRace() {
-    race = createRace(track, carIndex);
-    accumulator = 0;
-    lastCountdown = 4;
-    screen = SCREEN_PLAY;
-    audio.unlock();
-    announce(`Racing in the ${CARS[carIndex].name}. Three laps.`);
-  }
-
-  function toTitle() {
-    race = createRace(track, carIndex);
-    screen = SCREEN_TITLE;
-    announce('Dustline Rush. Pick a car and press Enter to start.');
-  }
-
-  function handleClick(click) {
-    if (!click) return;
-    audio.unlock();
-    if (screen === SCREEN_TITLE && boxes) {
-      for (const box of boxes.boxes) {
-        if (click.x >= box.x && click.x <= box.x + box.w && click.y >= box.y && click.y <= box.y + box.h) {
-          carIndex = box.index;
-          return;
-        }
-      }
-      const b = boxes.startButton;
-      if (click.x >= b.x && click.x <= b.x + b.w && click.y >= b.y && click.y <= b.y + b.h) startRace();
-    } else if (screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-    } else if (screen === SCREEN_RESULTS) {
-      toTitle();
-    }
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-
-    const actions = input.takeActions();
-    const click = input.takeClick();
-    if (actions & 16) carIndex = 0;
-    if (actions & 32) carIndex = 1;
-    if (actions & 64) carIndex = 2;
-    if (actions & ACTION_MUTE) {
-      const muted = audio.toggleMute();
-      announce(muted ? 'Sound off.' : 'Sound on.');
-    }
-    if (actions & ACTION_RESTART && screen !== SCREEN_TITLE) {
-      if (screen === SCREEN_RESULTS) toTitle();
-      else startRace();
-    }
-    if (screen === SCREEN_TITLE && actions & ACTION_CONFIRM) startRace();
-    else if (screen === SCREEN_PLAY && actions & ACTION_PAUSE) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (screen === SCREEN_PAUSED && (actions & (ACTION_PAUSE | ACTION_CONFIRM))) {
-      screen = SCREEN_PLAY;
-      announce('Racing.');
-    } else if (screen === SCREEN_RESULTS && actions & ACTION_CONFIRM) {
-      toTitle();
-    }
-    handleClick(click);
-
-    if (screen === SCREEN_PLAY) {
-      while (accumulator >= STEP) {
-        const events = race.step(input.drive(), STEP);
-        if (events & EVENT_LAP) {
-          audio.lapBeep();
-          announce(`Lap ${race.state.player.lap} of 3.`);
-        }
-        if (events & EVENT_FINISH) {
-          audio.finishFanfare();
-          screen = SCREEN_RESULTS;
-          const total = race.state.player.finishTime * 1000;
-          if (best === 0 || total < best) {
-            best = total;
-            saveBest(best);
-          }
-          announce(`Finished in position ${race.positionOf(race.state.player)}.`);
-        }
-        accumulator -= STEP;
-        if (screen !== SCREEN_PLAY) break;
-      }
-      const cd = Math.ceil(race.state.countdown);
-      if (race.state.phase === 'countdown' && cd !== lastCountdown && cd >= 1 && cd <= 3) {
-        audio.countBeep(false);
-        lastCountdown = cd;
-      }
-      if (race.state.phase === 'race' && lastCountdown !== 0) {
-        audio.countBeep(true);
-        lastCountdown = 0;
-      }
-      audio.update(race.state.player.speed, race.state.player.spec.topSpeed, race.state.player.drift > 0.5, true);
-    } else {
-      accumulator = 0;
-      audio.update(0, 1, false, false);
-    }
-    boxes = renderer.draw(race, screen, carIndex, best, audio.isMuted());
-  }
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Dustline Rush. Pick a car and press Enter to start.');
+function frame(now) {
   requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - lastTime) / 1000 || 0);
+  lastTime = now;
+  handleKeys();
+  if (race.state === 'title') {
+    // The title demo drives itself so the track is alive behind the menu.
+    demoTime += dt;
+    if (demoTime > 0.05) {
+      stepRace(race, playerAutopilot(race), FIXED_DT);
+      if (race.player.lap > TOTAL_LAPS || race.time > 90) {
+        const keep = race.player.spec.id;
+        race = createRace(track, keep);
+        race.state = 'title';
+      }
+      demoTime = 0;
+    }
+  } else {
+    accumulator += dt;
+    while (accumulator >= FIXED_DT) {
+      step(FIXED_DT);
+      accumulator -= FIXED_DT;
+    }
+  }
+  render();
+  endFrame(input);
 }
 
-if (shot) runShot(shot);
-else runGame();
+// Screenshot mode (?shot=start|play|finish): stage once, draw one frame,
+// then stop — headless Chrome captures the finished canvas.
+if (shotName) {
+  const staged = stageShot(shotName, { seed: 20261203 + seed });
+  race = staged.race;
+  if (shotName === 'start') {
+    race.state = 'title';
+    render();
+  } else if (shotName === 'play') {
+    race.state = 'racing';
+    render();
+  } else if (shotName === 'finish') {
+    race.state = 'results';
+    render();
+  }
+  document.title = `DUSTLINE RUSH — shot ${shotName}`;
+} else {
+  newRace();
+  requestAnimationFrame((t) => {
+    lastTime = t;
+    requestAnimationFrame(frame);
+  });
+}
+
+// Keep the tab honest about the race state for the harness.
+window.__dustline = {
+  get state() {
+    return race.state;
+  },
+  get race() {
+    return race;
+  },
+};

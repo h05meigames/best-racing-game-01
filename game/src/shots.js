@@ -1,60 +1,83 @@
-// DUSTLINE RUSH — screenshot scenes: each one plays the real race forward
-// from a fresh grid for a fixed number of steps, steered by a pure-pursuit
-// autopilot that chases the centreline, so the frame is what a real race
-// looks like and the same seed always gives the same frame.
-import { STEP } from './config.js';
+// DUSTLINE RUSH — deterministic shot staging for screenshots and the
+// hand-in program. No DOM here: main.js renders whatever stageShot returns,
+// and main.ts runs the same stages in Node to prove the game actually plays.
 
-const SAMPLE = STEP;
+import { buildTrack } from './track.js';
+import { createRace, stepRace, playerAutopilot } from './physics.js';
+import { PLAYER_CARS } from './config.js';
 
-/** Steer the player like a decent driver: aim at a point ahead on the line. */
-function autopilot(race, car) {
-  const track = race.track;
-  const look = 30 + Math.floor(Math.abs(car.speed) / 20);
-  const target = track.centreline[(car.lineIndex + look) % track.count];
-  const want = Math.atan2(target.y - car.y, target.x - car.x);
-  let diff = want - car.angle;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
-  const curve = track.curvatureAhead(car.lineIndex, 20);
-  const cornerSpeed = Math.max(200, 640 - curve * 380);
+const SHOT_SEED = 20261203;
+
+function runUntil(race, stop, maxSeconds) {
+  const maxSteps = Math.floor(maxSeconds * 60);
+  for (let step = 0; step < maxSteps; step++) {
+    stepRace(race, playerAutopilot(race));
+    if (stop(race)) break;
+  }
+  return race;
+}
+
+function playSnapshot(race) {
+  const p = race.player;
   return {
-    throttle: car.speed < cornerSpeed ? 1 : 0,
-    brake: car.speed > cornerSpeed + 60 ? 1 : 0,
-    steer: Math.max(-1, Math.min(1, diff * 2.6)),
-    handbrake: 0,
+    race,
+    state: race.state,
+    lap: p.lap,
+    place: p.place,
+    speed: Math.round(p.speed),
+    offTrack: p.offTrack,
+    time: race.time,
+    finished: p.finished,
   };
 }
 
-/**
- * Set `race` to the named scene and return the screen to draw over it.
- * start: on the grid at the countdown lights. play: mid-race, lap 2, flat
- * out on the back straight. finish: the player crossing the line to win.
- */
-export function stageShot(name, race) {
-  const { state } = race;
-  const player = state.player;
-  if (name !== 'play' && name !== 'finish') {
-    return { screen: 'title' };
+// Stage one named shot. `name` is 'start' | 'play' | 'finish'.
+// Returns the live race plus a small summary the caller can assert on.
+export function stageShot(name, opts = {}) {
+  const carId = opts.carId || PLAYER_CARS[0].id;
+  const track = buildTrack(opts.seed || SHOT_SEED);
+  const race = createRace(track, carId, opts.seed || SHOT_SEED);
+
+  if (name === 'start') {
+    // Title screen: cars sit on the grid, nothing has moved yet.
+    race.state = 'title';
+    return playSnapshot(race);
   }
-  // Skip the countdown and drive.
-  state.phase = 'race';
-  state.countdown = 0;
-  const seconds = name === 'play' ? 40 : 200;
-  const steps = Math.floor(seconds / SAMPLE);
-  for (let i = 0; i < steps; i += 1) {
-    if (state.phase !== 'race') break;
-    // The autopilot drives the player; rivals drive themselves.
-    const input = autopilot(race, player);
-    race.step(input, SAMPLE);
-    // Play scene: freeze on a fast, on-track moment on lap 2, so the frame
-    // shows the car on the asphalt, not sliding through the dust.
-    if (name === 'play' && player.lap === 2 && !player.offTrack && player.speed > 380) break;
-    if (player.finished) break;
+
+  if (name === 'play') {
+    race.state = 'racing';
+    // Drive until the player is mid-pack quick, on the asphalt, in lap 2 —
+    // the kind of frame that reads as a race in progress.
+    runUntil(
+      race,
+      (r) => r.player.lap >= 2 && r.player.speed > 210 && !r.player.offTrack,
+      60,
+    );
+    return playSnapshot(race);
   }
-  if (name === 'finish' && !player.finished) {
-    // The pilot was too slow to win in 200 s: force the results screen by
-    // letting the race stand as a mid-race frame instead of faking a win.
-    return { screen: 'play' };
+
+  if (name === 'finish') {
+    race.state = 'racing';
+    // Drive until the player crosses the line; rivals may still be out.
+    runUntil(race, (r) => r.player.finished, 120);
+    // Let the remaining rivals finish so the results table is complete.
+    runUntil(race, (r) => r.racers.every((c) => c.finished), 60);
+    race.state = 'results';
+    return playSnapshot(race);
   }
-  return { screen: name === 'finish' ? 'results' : 'play' };
+
+  throw new Error(`stageShot: unknown shot name ${JSON.stringify(name)}`);
+}
+
+// Quick self-check used by main.ts: every stage must reach its target.
+export function checkStages() {
+  const play = stageShot('play');
+  const finish = stageShot('finish');
+  const start = stageShot('start');
+  const problems = [];
+  if (play.lap < 2) problems.push(`play shot stuck on lap ${play.lap}`);
+  if (!finish.finished) problems.push('finish shot never finished');
+  if (finish.time > 120) problems.push(`finish shot took ${finish.time.toFixed(1)}s`);
+  if (start.state !== 'title') problems.push('start shot is not on the title screen');
+  return { ok: problems.length === 0, problems, play, finish, start };
 }
